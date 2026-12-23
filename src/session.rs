@@ -646,12 +646,15 @@ impl Session {
                     budget,
                     render::CdpRender {
                         cookies: Some(&cookies),
+                        allow_local: self.opts.allow_local,
                         ..Default::default()
                     },
                 )
                 .await
             }
-            FallbackRenderMode::Anonymous => render::render_html(url, budget).await,
+            FallbackRenderMode::Anonymous => {
+                render::render_html_with(url, budget, self.opts.allow_local).await
+            }
         }
     }
 

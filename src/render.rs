@@ -128,6 +128,16 @@ fn base_headless_args() -> Vec<String> {
     args
 }
 
+/// Chrome renders its own page when a navigation fails or is refused. That is
+/// not the site's content and must not replace the HTTP snapshot.
+#[cfg(feature = "js")]
+fn reject_error_page(html: String) -> Result<String> {
+    if html.contains("id=\"main-frame-error\"") && html.contains("class=\"neterror\"") {
+        bail!("headless browser could not load the page");
+    }
+    Ok(html)
+}
+
 /// Truncate a rendered DOM string to `MAX_RENDER_BYTES`, respecting char
 /// boundaries so the result stays valid UTF-8.
 #[cfg(feature = "js")]
@@ -183,14 +193,22 @@ return new TextDecoder("utf-8", {{ fatal: false }}).decode(capped);
 
 /// Render `url` with a headless browser and return the post-JavaScript DOM.
 ///
-/// `wait` doubles as the virtual-time budget — how long to let JS run.
-#[cfg(feature = "js")]
+/// `wait` doubles as the virtual-time budget — how long to let JS run. Local
+/// targets are refused; use [`render_html_with`] to opt in.
 pub async fn render_html(url: &str, wait: Duration) -> Result<String> {
+    render_html_with(url, wait, false).await
+}
+
+/// [`render_html`], with `allow_local` freeing loopback for the page and
+/// everything it loads. Chrome's traffic goes through [`crate::proxy`].
+#[cfg(feature = "js")]
+pub async fn render_html_with(url: &str, wait: Duration, allow_local: bool) -> Result<String> {
     let chrome = find_chrome()
         .context("no Chrome/Chromium/Edge found; set RUSTBROWSER_CHROME to its full path")?;
 
     let budget = wait.as_millis().max(1000).to_string();
-    let mut args = base_headless_args();
+    let proxy = ScreeningProxy::start(allow_local).await?;
+    let mut args = screened_args(proxy.addr());
     args.push(format!("--virtual-time-budget={budget}"));
     args.push("--dump-dom".into());
     args.push(url.to_string());
@@ -234,12 +252,12 @@ pub async fn render_html(url: &str, wait: Duration) -> Result<String> {
     if html.trim().is_empty() {
         bail!("headless render produced an empty DOM");
     }
-    Ok(html)
+    reject_error_page(html)
 }
 
 /// Stub used when built without the `js` feature.
 #[cfg(not(feature = "js"))]
-pub async fn render_html(_url: &str, _wait: Duration) -> Result<String> {
+pub async fn render_html_with(_url: &str, _wait: Duration, _allow_local: bool) -> Result<String> {
     bail!("headless rendering requires the 'js' feature")
 }
 
@@ -255,6 +273,8 @@ pub struct CdpRender<'a> {
     /// the isolated render profile before navigating. Only sent to the exact
     /// `url` being rendered — never a whole jar, never logged.
     pub cookies: Option<&'a str>,
+    /// Permit loopback targets, for the page and everything it loads.
+    pub allow_local: bool,
 }
 
 #[cfg(feature = "js")]
@@ -303,7 +323,7 @@ pub async fn render_html_cdp(url: &str, wait_for: &str, budget: Duration) -> Res
         budget,
         CdpRender {
             wait_for: Some(wait_for),
-            cookies: None,
+            ..Default::default()
         },
     )
     .await
@@ -322,7 +342,8 @@ pub async fn render_html_cdp(_url: &str, _wait_for: &str, _budget: Duration) -> 
 /// out, whether or not cookies were injected.
 #[cfg(feature = "js")]
 pub async fn render_html_cdp_with(url: &str, budget: Duration, r: CdpRender<'_>) -> Result<String> {
-    let mut chrome = CdpChrome::launch(base_headless_args())?;
+    let proxy = ScreeningProxy::start(r.allow_local).await?;
+    let mut chrome = CdpChrome::launch(screened_args(proxy.addr()))?;
 
     // Bound the whole session so a Chrome that connects but never responds
     // can't hang this future forever. The +15s margin mirrors render_html's
@@ -482,6 +503,7 @@ async fn cdp_session(
         .map(cap_dom)
         .filter(|s| !s.trim().is_empty())
         .context("CDP render produced an empty DOM")
+        .and_then(reject_error_page)
 }
 
 #[cfg(feature = "js")]
@@ -594,9 +616,17 @@ async fn capture(url: &str, opts: &ScreenshotOptions) -> Result<Screenshot> {
 
 #[cfg(feature = "js")]
 fn screenshot_args(proxy: std::net::SocketAddr) -> Vec<String> {
-    let mut args = base_headless_args();
+    let mut args = screened_args(proxy);
     // WebGL needs the GPU; without it a 3D page captures as an empty canvas.
     args.retain(|a| a != "--disable-gpu");
+    args
+}
+
+/// Flags for every headless launch: the shared ones, plus routing all of
+/// Chrome's traffic through the screening proxy.
+#[cfg(feature = "js")]
+fn screened_args(proxy: std::net::SocketAddr) -> Vec<String> {
+    let mut args = base_headless_args();
     args.push(format!("--proxy-server=http://{proxy}"));
     // Chrome skips the proxy for loopback unless told not to.
     args.push("--proxy-bypass-list=<-loopback>".into());
@@ -841,6 +871,66 @@ mod tests {
             cdp_ready_probe(None),
             "document.readyState === \"complete\""
         );
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn every_headless_launch_is_routed_through_the_proxy() {
+        let proxy = std::net::SocketAddr::from(([127, 0, 0, 1], 4321));
+        for args in [screened_args(proxy), screenshot_args(proxy)] {
+            for flag in [
+                "--proxy-server=http://127.0.0.1:4321",
+                "--proxy-bypass-list=<-loopback>",
+            ] {
+                assert!(args.iter().any(|a| a == flag), "{flag} missing");
+            }
+        }
+    }
+
+    /// The caller has not opted in to local targets, so neither DOM render may
+    /// let Chrome touch loopback, whatever the page asks for.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    #[ignore = "requires a local Chrome; run with --ignored"]
+    async fn dom_renders_cannot_reach_internal_addresses() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("<p>internal secret</p>", "text/html"),
+            )
+            .mount(&server)
+            .await;
+        let budget = Duration::from_secs(1);
+        let dumped = render_html(&server.uri(), budget).await;
+        let over_cdp = render_html_cdp_with(&server.uri(), budget, CdpRender::default()).await;
+        assert!(dumped.is_err(), "{dumped:?}");
+        assert!(over_cdp.is_err(), "{over_cdp:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// `allow_local` frees loopback only, and Chrome's error page must not come
+    /// back as if it were the site's content.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    #[ignore = "requires a local Chrome; run with --ignored"]
+    async fn dom_renders_fail_when_the_page_moves_to_a_blocked_address() {
+        let server = wiremock::MockServer::start().await;
+        let hop = "<p>before</p><script>location = 'http://169.254.169.254/'</script>";
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(hop, "text/html"))
+            .mount(&server)
+            .await;
+        let budget = Duration::from_secs(3);
+        let dumped = render_html_with(&server.uri(), budget, true).await;
+        let r = CdpRender {
+            wait_for: Some("#never"),
+            allow_local: true,
+            ..Default::default()
+        };
+        let over_cdp = render_html_cdp_with(&server.uri(), budget, r).await;
+        assert!(dumped.is_err(), "{dumped:?}");
+        assert!(over_cdp.is_err(), "{over_cdp:?}");
     }
 
     /// Calls `capture` directly to skip the URL check `screenshot` does first:

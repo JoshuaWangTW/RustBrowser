@@ -109,20 +109,21 @@ sets `RUSTBROWSER_NO_SANDBOX=1` (for containers or root where the sandbox
 cannot initialise). Headless rendering is also off the hot path: the lean HTTP
 fetch is the default and the browser is only launched when needed.
 
+Since 1.9.1, every headless browser RB starts sends all of its traffic through a
+loopback proxy inside RB. The proxy resolves each host, applies the block-list
+above, and dials only the addresses that passed. This covers redirects, iframes,
+subresources, WebSockets and DNS rebinding. WebRTC is separate: a Chrome flag
+stops it from using UDP outside the proxy. Before 1.9.1, RB screened only the
+URL it fetched, so a script on a public page could make the DOM render read an
+internal address. `allow_local` frees loopback here too, and nothing else.
+
 ### Screenshots
 
 `screenshot_url` (since 1.9) shows the caller everything a page displays,
 including cross-origin iframes, so a public page must not be able to embed an
-internal one. All of that browser's traffic goes through a loopback proxy inside
-RB. The proxy resolves each host, applies the block-list above, and dials only
-the addresses that passed. This covers redirects, iframes, subresources,
-WebSockets and DNS rebinding. The page's final URL is checked again before
-capture. The browser starts with no cookies and an empty, single-use profile.
+internal one. The proxy described above prevents that, and the page's final URL
+is checked again before capture. The browser starts with no cookies and an empty, single-use profile.
 The GPU stays enabled for this path, because WebGL pages are blank without it.
-
-The DOM renders used by `fetch_url` and sessions do **not** use this proxy yet.
-There, RB screens the URL it fetches, but not what Chrome loads or navigates to
-while it renders that page.
 
 ### Sessions & form submission
 

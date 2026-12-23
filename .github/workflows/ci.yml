@@ -45,6 +45,10 @@ jobs:
       - name: Test
         run: cargo test --verbose
 
+      # The runner image ships Chrome; these prove Chrome really uses the proxy.
+      - name: Headless Chrome tests
+        run: cargo test --lib --test smoke_login --test smoke_screenshot -- --ignored
+
       - name: Release build
         run: cargo build --release --verbose
 

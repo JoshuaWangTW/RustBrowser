@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, lookup_host};
 use tokio::task::{JoinHandle, JoinSet};
 use url::{Host, Position, Url};
@@ -80,23 +80,45 @@ async fn relay(mut client: TcpStream, allow_local: bool) -> Result<()> {
 
     let request = parse_head(&buf[..head_len])?;
     let mut upstream = connect_screened(&request.target, allow_local).await?;
-    match &request.forward_head {
-        Some(head) => upstream.write_all(head).await?,
-        None => {
-            client
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?
-        }
+    let Some(forward) = request.forward else {
+        client
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await?;
+        upstream.write_all(&buf[head_len..]).await?;
+        copy_bidirectional(&mut client, &mut upstream).await?;
+        return Ok(());
+    };
+
+    upstream.write_all(&forward.head).await?;
+    let early = &buf[head_len..];
+    let early = &early[..early.len().min(forward.body_len as usize)];
+    upstream.write_all(early).await?;
+    let (from_client, mut to_client) = client.split();
+    let (mut from_upstream, mut to_upstream) = upstream.split();
+    let mut body = from_client.take(forward.body_len - early.len() as u64);
+    let exchange = async {
+        copy(&mut body, &mut to_upstream).await?;
+        // More bytes mean a second request, possibly for another host. End the
+        // connection so Chrome sends it on a new one, where it is screened.
+        body.into_inner().read_u8().await
+    };
+    tokio::select! {
+        done = copy(&mut from_upstream, &mut to_client) => { done?; }
+        _ = exchange => {}
     }
-    upstream.write_all(&buf[head_len..]).await?;
-    copy_bidirectional(&mut client, &mut upstream).await?;
     Ok(())
 }
 
 struct ProxyRequest {
     target: Url,
-    /// The request head to send upstream; `None` for a `CONNECT` tunnel.
-    forward_head: Option<Vec<u8>>,
+    /// `None` for a `CONNECT` tunnel.
+    forward: Option<Forward>,
+}
+
+/// One plain-HTTP request to pass on.
+struct Forward {
+    head: Vec<u8>,
+    body_len: u64,
 }
 
 fn parse_head(head: &[u8]) -> Result<ProxyRequest> {
@@ -113,7 +135,7 @@ fn parse_head(head: &[u8]) -> Result<ProxyRequest> {
     if method == "CONNECT" {
         return Ok(ProxyRequest {
             target: Url::parse(&format!("https://{target}"))?,
-            forward_head: None,
+            forward: None,
         });
     }
 
@@ -123,8 +145,17 @@ fn parse_head(head: &[u8]) -> Result<ProxyRequest> {
     }
     let path = &target[Position::BeforePath..Position::AfterQuery];
     let mut out = format!("{method} {path} {version}\r\n").into_bytes();
+    let mut body_len = 0;
     for line in lines.filter(|l| !l.is_empty()) {
         let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            bail!("chunked request bodies are not supported");
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            body_len = std::str::from_utf8(&line[name.len() + 1..])?
+                .trim()
+                .parse()?;
+        }
         if name.eq_ignore_ascii_case(b"connection")
             || name.eq_ignore_ascii_case(b"proxy-connection")
         {
@@ -133,12 +164,13 @@ fn parse_head(head: &[u8]) -> Result<ProxyRequest> {
         out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
     }
-    // One request per connection: a reused one could carry a request for a
-    // different host to this upstream.
     out.extend_from_slice(b"Connection: close\r\n\r\n");
     Ok(ProxyRequest {
         target,
-        forward_head: Some(out),
+        forward: Some(Forward {
+            head: out,
+            body_len,
+        }),
     })
 }
 
@@ -211,8 +243,41 @@ mod tests {
         let seen = &server.received_requests().await.unwrap()[0];
         assert!(!seen.headers.contains_key("proxy-connection"));
 
-        let metadata = "CONNECT 169.254.169.254:80 HTTP/1.1\r\n\r\n".to_string();
-        assert_eq!(exchange(&proxy, metadata).await, "");
+        let metadata = Url::parse("http://169.254.169.254/").unwrap();
+        let err = connect_screened(&metadata, true).await.unwrap_err();
+        assert!(err.to_string().contains("refusing to connect"), "{err}");
+    }
+
+    /// An origin that ignores `Connection: close` must not receive the next
+    /// request, which may be meant for an internal host.
+    #[tokio::test]
+    async fn a_connection_carries_only_one_request() {
+        let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let received = tokio::spawn(async move {
+            let (mut conn, _) = origin.accept().await.unwrap();
+            let mut seen = vec![0; 4096];
+            let n = conn.read(&mut seen).await.unwrap();
+            seen.truncate(n);
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = conn.read_to_end(&mut seen).await;
+            String::from_utf8(seen).unwrap()
+        });
+
+        let proxy = ScreeningProxy::start(true).await.unwrap();
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        let first = format!("POST http://{addr}/ HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody");
+        client.write_all(first.as_bytes()).await.unwrap();
+        let mut reply = [0; 40];
+        client.read_exact(&mut reply).await.unwrap();
+        assert!(reply.ends_with(b"ok"));
+
+        let second = b"GET http://10.0.0.1/admin HTTP/1.1\r\n\r\n";
+        client.write_all(second).await.unwrap();
+        let received = received.await.unwrap();
+        assert!(received.ends_with("body"), "{received}");
     }
 
     #[tokio::test]

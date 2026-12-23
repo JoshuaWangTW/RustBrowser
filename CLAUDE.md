@@ -34,7 +34,7 @@ $env:CARGO_HTTP_CHECK_REVOKE = "false"
 ## 安全紅線（優先不要做）
 
 - 不做 pixel-level click；不做完整 JS browser；不讓 LLM 未確認執行任意 POST；不把 RB 做成 Chrome clone。
-- 截圖只在主動呼叫 `screenshot_url` 時回傳(1.9 起),其他工具與 fallback 一律不附截圖；截圖用的 Chrome 流量必須走 `src/proxy.rs`。
+- 截圖只在主動呼叫 `screenshot_url` 時回傳(1.9 起),其他工具與 fallback 一律不附截圖；任何 headless Chrome 的流量都必須走 `src/proxy.rs`(用 `screened_args` 啟動)。
 - 公開 surface 受 semver 凍結（`docs/API.md` + `tests/schema_freeze.rs`）：additive 可以，breaking = major。
 
 ## 慣例
