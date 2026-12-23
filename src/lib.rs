@@ -13,6 +13,8 @@ pub mod fallback;
 pub mod fetch;
 pub mod jev;
 pub mod planner;
+#[cfg(feature = "js")]
+mod proxy;
 pub mod render;
 #[cfg(feature = "robots")]
 pub mod robots;

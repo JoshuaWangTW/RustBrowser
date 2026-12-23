@@ -109,6 +109,21 @@ sets `RUSTBROWSER_NO_SANDBOX=1` (for containers or root where the sandbox
 cannot initialise). Headless rendering is also off the hot path: the lean HTTP
 fetch is the default and the browser is only launched when needed.
 
+### Screenshots
+
+`screenshot_url` (since 1.9) shows the caller everything a page displays,
+including cross-origin iframes, so a public page must not be able to embed an
+internal one. All of that browser's traffic goes through a loopback proxy inside
+RB. The proxy resolves each host, applies the block-list above, and dials only
+the addresses that passed. This covers redirects, iframes, subresources,
+WebSockets and DNS rebinding. The page's final URL is checked again before
+capture. The browser starts with no cookies and an empty, single-use profile.
+The GPU stays enabled for this path, because WebGL pages are blank without it.
+
+The DOM renders used by `fetch_url` and sessions do **not** use this proxy yet.
+There, RB screens the URL it fetches, but not what Chrome loads or navigates to
+while it renders that page.
+
 ### Sessions & form submission
 
 Stateful sessions (`session_*`) keep a per-session cookie jar and submit HTML

@@ -23,13 +23,18 @@ use serde_json::{Value, json};
 #[cfg(feature = "js")]
 use tokio::net::TcpStream;
 #[cfg(feature = "js")]
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 #[cfg(feature = "js")]
 use tokio::time::timeout;
 #[cfg(feature = "js")]
 use tokio_tungstenite::tungstenite::Message;
 #[cfg(feature = "js")]
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+#[cfg(feature = "js")]
+use crate::fetch::validate_cached_url;
+#[cfg(feature = "js")]
+use crate::proxy::ScreeningProxy;
 
 /// Below this many characters of extracted text, an Auto-mode page is a
 /// candidate for headless re-rendering (if it also looks like a JS app).
@@ -317,32 +322,7 @@ pub async fn render_html_cdp(_url: &str, _wait_for: &str, _budget: Duration) -> 
 /// out, whether or not cookies were injected.
 #[cfg(feature = "js")]
 pub async fn render_html_cdp_with(url: &str, budget: Duration, r: CdpRender<'_>) -> Result<String> {
-    let chrome = find_chrome()
-        .context("no Chrome/Chromium/Edge found; set RUSTBROWSER_CHROME to its full path")?;
-
-    let uniq = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let user_dir =
-        std::env::temp_dir().join(format!("rustbrowser-cdp-{}-{uniq}", std::process::id()));
-    let _ = std::fs::create_dir_all(&user_dir);
-    // Guarantees the temp dir is removed even on early return, cancellation,
-    // or panic — a plain call at the end of this function would miss all three.
-    let _guard = TempDirGuard(user_dir.clone());
-
-    let mut args = base_headless_args();
-    args.push("--remote-debugging-port=0".into());
-    args.push(format!("--user-data-dir={}", user_dir.display()));
-    args.push("about:blank".into());
-
-    let mut child = Command::new(&chrome)
-        .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("launching headless Chrome for CDP")?;
+    let mut chrome = CdpChrome::launch(base_headless_args())?;
 
     // Bound the whole session so a Chrome that connects but never responds
     // can't hang this future forever. The +15s margin mirrors render_html's
@@ -350,7 +330,7 @@ pub async fn render_html_cdp_with(url: &str, budget: Duration, r: CdpRender<'_>)
     // caller falls back to the plain HTTP snapshot.
     let outcome = match timeout(
         budget + Duration::from_secs(15),
-        cdp_session(url, r.wait_for, r.cookies, budget, &user_dir),
+        cdp_session(url, r.wait_for, r.cookies, budget, &chrome.user_dir.0),
     )
     .await
     {
@@ -359,8 +339,48 @@ pub async fn render_html_cdp_with(url: &str, budget: Duration, r: CdpRender<'_>)
     };
     // Always tear the browser down; `kill_on_drop` is the backstop if this
     // future itself gets cancelled before reaching this line.
-    let _ = child.kill().await;
+    let _ = chrome.child.kill().await;
     outcome
+}
+
+/// A headless Chrome with a DevTools port and a single-use profile. Fields drop
+/// in order: the process is killed before its profile directory is removed.
+#[cfg(feature = "js")]
+struct CdpChrome {
+    child: Child,
+    user_dir: TempDirGuard,
+}
+
+#[cfg(feature = "js")]
+impl CdpChrome {
+    fn launch(mut args: Vec<String>) -> Result<Self> {
+        let chrome = find_chrome()
+            .context("no Chrome/Chromium/Edge found; set RUSTBROWSER_CHROME to its full path")?;
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let user_dir =
+            std::env::temp_dir().join(format!("rustbrowser-cdp-{}-{uniq}", std::process::id()));
+        let _ = std::fs::create_dir_all(&user_dir);
+        // Guarantees the temp dir is removed even on early return, cancellation,
+        // or panic — a plain call at the end of this function would miss all three.
+        let user_dir = TempDirGuard(user_dir);
+
+        args.push("--remote-debugging-port=0".into());
+        args.push(format!("--user-data-dir={}", user_dir.0.display()));
+        args.push("about:blank".into());
+
+        let child = Command::new(&chrome)
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("launching headless Chrome for CDP")?;
+        Ok(Self { child, user_dir })
+    }
 }
 
 /// Stub used when built without the `js` feature.
@@ -413,11 +433,7 @@ async fn cdp_session(
     budget: Duration,
     user_dir: &Path,
 ) -> Result<String> {
-    let port = read_devtools_port(user_dir, Duration::from_secs(15)).await?;
-    let ws_url = page_ws_url(port).await?;
-    let (mut ws, _) = connect_async(&ws_url)
-        .await
-        .context("connecting to Chrome DevTools")?;
+    let mut ws = cdp_connect(user_dir).await?;
 
     let mut id = 1u64;
     cdp_call(&mut ws, id, "Page.enable", json!({})).await?;
@@ -447,19 +463,7 @@ async fn cdp_session(
     cdp_call(&mut ws, id, "Page.navigate", json!({ "url": url })).await?;
     id += 1;
 
-    let probe = cdp_ready_probe(wait_for);
-    let deadline = Instant::now() + budget;
-    loop {
-        if cdp_eval(&mut ws, id, &probe).await?.as_bool() == Some(true) {
-            id += 1;
-            break;
-        }
-        id += 1;
-        if Instant::now() >= deadline {
-            break; // give up waiting; capture the current DOM
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    cdp_wait_ready(&mut ws, &mut id, wait_for, budget).await?;
 
     // Cap by UTF-8 bytes in the browser so the CDP payload itself is bounded.
     // `cap_dom` remains a byte-level backstop after JSON decoding.
@@ -478,6 +482,173 @@ async fn cdp_session(
         .map(cap_dom)
         .filter(|s| !s.trim().is_empty())
         .context("CDP render produced an empty DOM")
+}
+
+#[cfg(feature = "js")]
+async fn cdp_connect(user_dir: &Path) -> Result<Ws> {
+    let port = read_devtools_port(user_dir, Duration::from_secs(15)).await?;
+    let ws_url = page_ws_url(port).await?;
+    let (ws, _) = connect_async(&ws_url)
+        .await
+        .context("connecting to Chrome DevTools")?;
+    Ok(ws)
+}
+
+/// Poll until the page is ready (see [`cdp_ready_probe`]). Running out of
+/// `budget` is not an error: the caller captures whatever is there.
+#[cfg(feature = "js")]
+async fn cdp_wait_ready(
+    ws: &mut Ws,
+    id: &mut u64,
+    wait_for: Option<&str>,
+    budget: Duration,
+) -> Result<()> {
+    let probe = cdp_ready_probe(wait_for);
+    let deadline = Instant::now() + budget;
+    loop {
+        let ready = cdp_eval(ws, *id, &probe).await?.as_bool() == Some(true);
+        *id += 1;
+        if ready || Instant::now() >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Options for [`screenshot`]. Out-of-range values are clamped.
+#[derive(Debug, Clone)]
+pub struct ScreenshotOptions {
+    /// Viewport size in CSS pixels (320–1920 × 240–2000).
+    pub width: u32,
+    pub height: u32,
+    /// How long to wait for the page to load (1–60s).
+    pub timeout: Duration,
+    /// Extra real time after load, for animations and WebGL (at most 15s).
+    pub settle: Duration,
+    /// Wait for this CSS selector instead of the `load` event.
+    pub wait_for: Option<String>,
+    /// Permit loopback targets, for the page and everything it loads.
+    pub allow_local: bool,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 800,
+            timeout: Duration::from_secs(20),
+            settle: Duration::from_secs(1),
+            wait_for: None,
+            allow_local: false,
+        }
+    }
+}
+
+/// One captured viewport.
+#[derive(Debug, Clone)]
+pub struct Screenshot {
+    pub final_url: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    /// The JPEG, base64-encoded as Chrome returns it and MCP expects it.
+    pub jpeg_base64: String,
+}
+
+/// Capture what `url` looks like in a fresh, cookie-less headless Chrome. All of
+/// Chrome's traffic goes through [`crate::proxy`], so neither the page nor
+/// anything it embeds can reach an address RB itself would refuse.
+#[cfg(feature = "js")]
+pub async fn screenshot(url: &str, opts: &ScreenshotOptions) -> Result<Screenshot> {
+    validate_cached_url(url, opts.allow_local)?;
+    capture(url, opts).await
+}
+
+/// Stub used when built without the `js` feature.
+#[cfg(not(feature = "js"))]
+pub async fn screenshot(_url: &str, _opts: &ScreenshotOptions) -> Result<Screenshot> {
+    bail!("screenshots require the 'js' feature")
+}
+
+#[cfg(feature = "js")]
+async fn capture(url: &str, opts: &ScreenshotOptions) -> Result<Screenshot> {
+    let opts = ScreenshotOptions {
+        width: opts.width.clamp(320, 1920),
+        height: opts.height.clamp(240, 2000),
+        timeout: opts
+            .timeout
+            .clamp(Duration::from_secs(1), Duration::from_secs(60)),
+        settle: opts.settle.min(Duration::from_secs(15)),
+        ..opts.clone()
+    };
+    let proxy = ScreeningProxy::start(opts.allow_local).await?;
+    let mut chrome = CdpChrome::launch(screenshot_args(proxy.addr()))?;
+    let outcome = timeout(
+        opts.timeout + opts.settle + Duration::from_secs(15),
+        screenshot_session(url, &opts, &chrome.user_dir.0),
+    )
+    .await;
+    let _ = chrome.child.kill().await;
+    outcome.context("screenshot timed out")?
+}
+
+#[cfg(feature = "js")]
+fn screenshot_args(proxy: std::net::SocketAddr) -> Vec<String> {
+    let mut args = base_headless_args();
+    // WebGL needs the GPU; without it a 3D page captures as an empty canvas.
+    args.retain(|a| a != "--disable-gpu");
+    args.push(format!("--proxy-server=http://{proxy}"));
+    // Chrome skips the proxy for loopback unless told not to.
+    args.push("--proxy-bypass-list=<-loopback>".into());
+    args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+    args
+}
+
+#[cfg(feature = "js")]
+async fn screenshot_session(
+    url: &str,
+    opts: &ScreenshotOptions,
+    user_dir: &Path,
+) -> Result<Screenshot> {
+    let mut ws = cdp_connect(user_dir).await?;
+    let metrics = json!({
+        "width": opts.width, "height": opts.height, "deviceScaleFactor": 1, "mobile": false
+    });
+    cdp_call(&mut ws, 1, "Emulation.setDeviceMetricsOverride", metrics).await?;
+    let nav = cdp_call(&mut ws, 2, "Page.navigate", json!({ "url": url })).await?;
+    if let Some(error) = nav.get("errorText").and_then(Value::as_str) {
+        bail!("page could not be loaded: {error}");
+    }
+
+    let mut id = 3;
+    cdp_wait_ready(&mut ws, &mut id, opts.wait_for.as_deref(), opts.timeout).await?;
+    tokio::time::sleep(opts.settle).await;
+
+    let page = cdp_eval(&mut ws, id, "[location.href, document.title.slice(0, 300)]").await?;
+    let final_url = page[0].as_str().unwrap_or_default().to_string();
+    validate_cached_url(&final_url, opts.allow_local)
+        .context("page navigated to a URL that is not allowed or failed to load")?;
+
+    let shot = cdp_call(
+        &mut ws,
+        id + 1,
+        "Page.captureScreenshot",
+        json!({ "format": "jpeg", "quality": 70 }),
+    )
+    .await?;
+    let jpeg_base64 = shot
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+        .context("Chrome returned no image")?
+        .to_string();
+    Ok(Screenshot {
+        final_url,
+        title: page[1].as_str().unwrap_or_default().to_string(),
+        width: opts.width,
+        height: opts.height,
+        jpeg_base64,
+    })
 }
 
 /// Send one CDP request and return the `result` of the matching-id response.
@@ -670,6 +841,23 @@ mod tests {
             cdp_ready_probe(None),
             "document.readyState === \"complete\""
         );
+    }
+
+    /// Calls `capture` directly to skip the URL check `screenshot` does first:
+    /// the proxy alone must stop Chrome from reaching loopback.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    #[ignore = "requires a local Chrome; run with --ignored"]
+    async fn chrome_cannot_bypass_the_screening_proxy() {
+        let server = wiremock::MockServer::start().await;
+        let err = capture(&server.uri(), &ScreenshotOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("page could not be loaded"),
+            "{err:#}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[cfg(feature = "js")]
