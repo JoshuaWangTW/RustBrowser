@@ -99,6 +99,26 @@ Same parameters as `fetch_url` **except** `url`/`selector`, plus:
 | `urls` | array of string (required) | — |
 | `concurrency` | integer | `8` |
 
+### `screenshot_url`
+
+Since 1.9. Returns two content blocks: text (JSON `{final_url, title, width,
+height}`) and the viewport as a `image/jpeg` image. Out-of-range numbers are
+clamped.
+
+| Param | Type | Default |
+|---|---|---|
+| `url` | string (required) | — |
+| `width` | integer (`320`–`1920`) | `1280` |
+| `height` | integer (`240`–`2000`) | `800` |
+| `js_wait` | integer (ms after load, at most `15000`) | `1000` |
+| `js_wait_for` | string (CSS selector) | — |
+| `timeout_secs` | integer (`1`–`60`) | `20` |
+| `allow_local` | bool | `false` |
+
+It needs a local Chrome, Chromium or Edge. Each call starts a new browser with
+no cookies. If `js_wait_for` never matches, the page is captured as it is when
+`timeout_secs` runs out.
+
 ### Session tools (stateful Browser Use)
 
 A session keeps a cookie jar, the current URL, a redirect history, and the last

@@ -5,6 +5,22 @@ All notable changes to RustBrowser are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) from `1.0.0` onward (see
 [Stability & versioning](README.md#穩定性與版本-stability--versioning)).
 
+## [1.9.0]
+
+**Screenshots on request**: RB can now show a page, not only read it.
+
+### Added
+- **`screenshot_url`** (MCP) and `render::screenshot` (library): a JPEG of the
+  viewport, for layout, charts, canvas and WebGL. It runs only when called; no
+  other tool returns images. It cannot click, scroll or use session cookies.
+- **Screening proxy** (`src/proxy.rs`): the screenshot browser reaches the
+  network only through RB, so redirects, iframes and subresources get the same
+  SSRF block-list as a normal fetch. See `SECURITY.md`.
+
+### Fixed
+- The `session_start.js` description said session cookies are not carried into
+  the fallback browser. They have been since 1.7.
+
 ## [1.8.0]
 
 **Jev planner** — the technique from `browser-use/jev-ultrafast` grafted onto

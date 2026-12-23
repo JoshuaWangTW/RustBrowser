@@ -68,6 +68,7 @@ Release 執行檔約 **8 MB** 單一靜態檔;熱路徑抓取+萃取(含網路)�
 | `robots` | `src/robots.rs` | (opt-in)抓取/解析/快取 robots.txt,強制 Disallow 規則 |
 | `cache` | `src/cache.rs` | 分層快取 fetch HTML 與 headless render DOM,含 TTL、`info`/`prune`/`clear` 維護 |
 | `render` | `src/render.rs` | 偵測 JS 動態站,呼叫系統 Chrome `--dump-dom` 補渲染 |
+| `proxy` | `src/proxy.rs` | 截圖時 Chrome 的唯一出口:解析網域、套用 SSRF 黑名單後才連線 |
 | `extract` | `src/extract.rs` | Readability 萃取正文(article),或整頁 body 擷取(full,去 script/style) |
 | `budget` | `src/budget.rs` | 依 token 預算在段落邊界截斷輸出 |
 | `convert` | `src/convert.rs` | 乾淨 HTML → 精簡 Markdown,壓縮對齊空格 |
@@ -75,7 +76,7 @@ Release 執行檔約 **8 MB** 單一靜態檔;熱路徑抓取+萃取(含網路)�
 | `actions` | `src/actions.rs` | action tree:links/forms/buttons/downloads + 穩定 action_id(Browser Use) |
 | `tokens` | `src/tokens.rs` | 估算原始/輸出 token,回報節省比例 |
 | (lib) | `src/lib.rs` | `distill()` / `distill_many()` 串接整條管線 |
-| MCP | `src/bin/rustbrowser-mcp.rs` | MCP server,暴露 `fetch_url` / `fetch_urls` 工具 |
+| MCP | `src/bin/rustbrowser-mcp.rs` | MCP server,暴露 `fetch_url` / `fetch_urls` / `screenshot_url` 等工具 |
 
 ## 使用方式:CLI
 
@@ -234,18 +235,19 @@ Fallback Policy 的嚴格分層:**RB 解不了 → 才進 Chrome**。v1.4 把「
   - `js_app` —— 未渲染的 client-side app(框架標記 / script-heavy 殼 / canvas / shadow DOM)且萃取內容過薄。
   - `no_actions` —— 要求 action tree 卻一個可操作元素都沒有,而頁面明顯在跑 script(表單/連結由 JS 動態生成)。
   - `forced` —— `js=always` 強制。
-- **升級行為**:session 的 idempotent 步驟 settle 後,broker 對該 URL 跑**一次**有界 headless render(沿用既有 sandbox + DOM 上限),rendered DOM **重新走同一條 token-lean 蒸餾管線** —— LLM 拿到的仍是壓縮後的內容 + action tree,**絕不塞 raw DOM 或截圖**。render 失敗非致命(保留 HTTP snapshot,log 記 `chrome_fallback_failed`)。
+- **升級行為**:session 的 idempotent 步驟 settle 後,broker 對該 URL 跑**一次**有界 headless render(沿用既有 sandbox + DOM 上限),rendered DOM **重新走同一條 token-lean 蒸餾管線** —— LLM 拿到的仍是壓縮後的內容 + action tree,**fallback 絕不塞 raw DOM 或截圖**(要看畫面請主動呼叫 `screenshot_url`)。render 失敗非致命(保留 HTTP snapshot,log 記 `chrome_fallback_failed`)。
 - **安全邊界**:只有 idempotent 步驟會升級;**已確認的非 GET 提交結果頁絕不會被瀏覽器重抓**。
 - **v1.7 起,fallback 瀏覽器改為攜帶 session cookies(隔離 profile)**:session 若已持有正在渲染那個 URL 的 cookie,會透過 CDP `Network.setCookie` 注入到一個**全新、僅此一次的 Chrome `--user-data-dir`**——只送出這一個 URL 該有的 cookie,絕不是整包 jar,且 cookie 值只在這條本機 CDP 連線上出現,絕不寫進 `operation_log` 或任何診斷輸出。render 結束前先送 `Network.clearBrowserCookies`,接著刪除該 temp profile 目錄(Windows 上剛結束的 Chrome 可能短暫鎖檔,因此會重試幾次;刪不掉屬安全風險,會留下警告而非靜默放棄)。這代表登入牆後頁面現在能在 fallback 渲染出登入後的內容(先前一律匿名渲染;可由 `fallback_reason` + `used_headless` 判讀)。沒有 cookie 的匿名 session 行為不變。要恢復 v1.7 之前「fallback 一律匿名」的行為,設定環境變數 `RUSTBROWSER_FALLBACK_NO_COOKIES=1`。
 - **控制**:`session_start` 的 `js`(off / auto 預設 / always)與 `js_wait`(毫秒)。
 
 ## 使用方式:給 Claude Code 用(MCP)
 
-`rustbrowser-mcp` 是 stdio MCP server,暴露三個工具,Claude 呼叫即可拿到精簡內容,**原始 HTML 完全不進對話**:
+`rustbrowser-mcp` 是 stdio MCP server,暴露以下工具(另有 `session_*`,見上),Claude 呼叫即可拿到精簡內容,**原始 HTML 完全不進對話**:
 
 - **`fetch_url`** — 抓單一頁面
 - **`fetch_urls`** — 一次並發抓多個頁面(比反覆呼叫 `fetch_url` 快得多)
 - **`observe_url`** — 抓頁面摘要 **+ action tree**(links/forms/buttons/downloads,JSON),給 Browser Use「接下來能做什麼」的決策用
+- **`screenshot_url`** — 看畫面:回傳一張 JPEG 截圖(預設 1280×800)。只在外觀重要時用(版面、圖表、canvas/WebGL、檢查自己做的 UI),讀文字仍用 `fetch_url`。每次開全新、無 cookie 的瀏覽器,不能點擊或捲動
 
 專案根目錄已附 `.mcp.json`(指向 release binary)。或手動註冊:
 
@@ -295,7 +297,7 @@ CI 會執行 fmt、clippy、build、test、release build,並檢查 release binar
 從 `1.0.0` 起,本專案遵循 [Semantic Versioning](https://semver.org/)。`1.x` 內**保證不破壞**的公開介面:
 
 - **CLI** —— `fetch` 既有旗標與 `cache` 子命令的名稱與語意。
-- **MCP** —— `fetch_url` / `fetch_urls` 工具與其參數名稱、型別。
+- **MCP** —— `fetch_url` / `fetch_urls` / `screenshot_url` 工具與其參數名稱、型別。
 - **函式庫** —— `rustbrowser` crate 的公開 API(`distill`、`distill_many`、`distill_html`、`DistillOptions`、`Distilled` 等)。
 - **JSON 輸出** —— `--format json` / MCP `format=json` 之 `Distilled` 結構既有欄位。
 

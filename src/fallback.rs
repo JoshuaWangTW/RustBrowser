@@ -4,8 +4,9 @@
 //! RB-first: the lean HTTP pipeline stays the default. Only when RB's own
 //! extraction looks insufficient does the broker escalate ONE page load to the
 //! system's headless Chrome — and even then the rendered DOM is re-distilled
-//! through the same token-lean pipeline, so the LLM never sees a raw DOM or a
-//! screenshot.
+//! through the same token-lean pipeline, so the LLM never sees a raw DOM.
+//! Fallback never adds a screenshot either; that is a separate, explicit request
+//! ([`crate::render::screenshot`]).
 //!
 //! The decision is pure and explainable: every escalation carries a
 //! [`FallbackReason`] that lands in the planner view and the operation log,

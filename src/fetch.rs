@@ -616,7 +616,7 @@ async fn resolve_safely(
 /// Keep only addresses permitted by the policy. Errors if every resolved
 /// address is blocked, so a host that resolves solely to internal space is
 /// refused at connect time instead of silently dialing nothing.
-fn screen_resolved_addrs(
+pub(crate) fn screen_resolved_addrs(
     host: &str,
     addrs: impl Iterator<Item = SocketAddr>,
     allow_local: bool,
