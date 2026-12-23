@@ -356,6 +356,7 @@ mod tests {
 
     fn link(id: &str, text: &str, href: &str) -> LinkAction {
         LinkAction {
+            mark: None,
             action_id: id.to_string(),
             text: text.to_string(),
             href: href.to_string(),
@@ -364,6 +365,7 @@ mod tests {
 
     fn field(name: &str, kind: &str) -> FormField {
         FormField {
+            mark: None,
             name: name.to_string(),
             kind: kind.to_string(),
             value: None,
@@ -386,6 +388,7 @@ mod tests {
             links: vec![link("link_0", "About", "https://e.com/about")],
             forms: vec![
                 FormAction {
+                    mark: None,
                     action_id: "form_0".to_string(),
                     method: "GET".to_string(),
                     action: "https://e.com/search".to_string(),
@@ -393,6 +396,7 @@ mod tests {
                     fields: vec![field("q", "search")],
                 },
                 FormAction {
+                    mark: None,
                     action_id: "form_1".to_string(),
                     method: "POST".to_string(),
                     action: "https://e.com/login".to_string(),
@@ -407,11 +411,13 @@ mod tests {
                 },
             ],
             buttons: vec![ButtonAction {
+                mark: None,
                 action_id: "button_0".to_string(),
                 text: "Load more".to_string(),
                 kind: "button".to_string(),
             }],
             downloads: vec![DownloadAction {
+                mark: None,
                 action_id: "download_0".to_string(),
                 text: String::new(),
                 href: "https://e.com/report.pdf".to_string(),
@@ -440,6 +446,7 @@ mod tests {
         let searchy = ActionTree {
             links: vec![link("link_0", "Home", "https://e.com/")],
             forms: vec![FormAction {
+                mark: None,
                 action_id: "form_0".to_string(),
                 method: "GET".to_string(),
                 action: "https://e.com/search".to_string(),

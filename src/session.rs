@@ -807,12 +807,14 @@ mod tests {
 
     fn form() -> FormAction {
         FormAction {
+            mark: None,
             action_id: "form_0".into(),
             method: "POST".into(),
             action: "https://example.com/login".into(),
             submit_id: "form_0.submit".into(),
             fields: vec![
                 FormField {
+                    mark: None,
                     name: "csrf".into(),
                     kind: "hidden".into(),
                     value: Some("tok".into()),
@@ -820,6 +822,7 @@ mod tests {
                     required: false,
                 },
                 FormField {
+                    mark: None,
                     name: "user".into(),
                     kind: "text".into(),
                     value: None,
@@ -827,6 +830,7 @@ mod tests {
                     required: true,
                 },
                 FormField {
+                    mark: None,
                     name: "role".into(),
                     kind: "select".into(),
                     value: None,

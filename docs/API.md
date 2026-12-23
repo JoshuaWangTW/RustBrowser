@@ -102,8 +102,9 @@ Same parameters as `fetch_url` **except** `url`/`selector`, plus:
 ### `screenshot_url`
 
 Since 1.9. Returns two content blocks: text (JSON `{final_url, title, width,
-height}`) and the viewport as a `image/jpeg` image. Out-of-range numbers are
-clamped.
+height, view, page_width, page_height, marks?, marks_omitted?}`) and an
+`image/jpeg` image. `width` and `height` are the image size. `view` (since 1.10)
+is the part of the page it shows. Out-of-range numbers are clamped.
 
 | Param | Type | Default |
 |---|---|---|
@@ -112,6 +113,8 @@ clamped.
 | `height` | integer (`240`–`2000`) | `800` |
 | `js_wait` | integer (ms after load, at most `15000`) | `1000` |
 | `js_wait_for` | string (CSS selector) | — |
+| `region` (since 1.10) | `{x, y, width, height}` | — (the viewport) |
+| `marks` (since 1.10) | bool | `false` |
 | `timeout_secs` | integer (`1`–`60`) | `20` |
 | `allow_local` | bool | `false` |
 
@@ -119,6 +122,18 @@ It needs a local Chrome, Chromium or Edge. Each call starts a new browser with
 no cookies. A JPEG is usually 30–150 KB; a very detailed page at the largest
 viewport can exceed 1 MB. If `js_wait_for` never matches, the page is captured as it is when
 `timeout_secs` runs out.
+
+`region`, `view` and `marks[].box` are CSS pixels from the top left of the page.
+A region is cut to the page and scaled to fill `width`, up to 4x and an image
+height of 2000. A region that is empty or outside the page is an error.
+
+`marks` lists `{id, text, href?, box}` for each visible, uncovered link, button
+and form field, and draws its id on the image. A form field's id is
+`form_N.<name>`. Ids are numbered like `observe_url`'s, but the page is loaded
+again: if its content changed or `observe_url` did not run its scripts, compare
+`text` and `href` before you use an id. At most 100 marks are drawn, top to
+bottom, and `marks_omitted` counts the rest. Labels can cover text on dense
+pages; capture without `marks`, or a smaller `region`, to read it.
 
 ### Session tools (stateful Browser Use)
 

@@ -20,6 +20,7 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(feature = "js")]
 use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 #[cfg(feature = "js")]
 use serde_json::{Value, json};
 #[cfg(feature = "js")]
@@ -33,6 +34,8 @@ use tokio_tungstenite::tungstenite::Message;
 #[cfg(feature = "js")]
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+#[cfg(feature = "js")]
+use crate::actions::{ActionLimits, MARK_ATTR, extract_actions};
 #[cfg(feature = "js")]
 use crate::fetch::validate_cached_url;
 #[cfg(feature = "js")]
@@ -561,6 +564,34 @@ pub struct ScreenshotOptions {
     pub wait_for: Option<String>,
     /// Permit loopback targets, for the page and everything it loads.
     pub allow_local: bool,
+    /// Capture this part of the page, enlarged up to 4x, instead of the
+    /// viewport. It may lie below the fold.
+    pub region: Option<Rect>,
+    /// Draw a labelled box on each visible action and list them in
+    /// [`Screenshot::marks`].
+    pub marks: bool,
+}
+
+/// A rectangle in CSS pixels, measured from the top left of the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One labelled box on a screenshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct Mark {
+    /// `observe_url`'s id for the action; a form field is `form_N.<name>`.
+    pub id: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(rename = "box")]
+    pub rect: Rect,
 }
 
 impl Default for ScreenshotOptions {
@@ -572,18 +603,31 @@ impl Default for ScreenshotOptions {
             settle: Duration::from_secs(1),
             wait_for: None,
             allow_local: false,
+            region: None,
+            marks: false,
         }
     }
 }
 
-/// One captured viewport.
-#[derive(Debug, Clone)]
+/// One captured image.
+#[derive(Debug, Clone, Serialize)]
 pub struct Screenshot {
     pub final_url: String,
     pub title: String,
+    /// Image size in pixels.
     pub width: u32,
     pub height: u32,
+    /// The part of the page the image shows.
+    pub view: Rect,
+    pub page_width: u32,
+    pub page_height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks: Option<Vec<Mark>>,
+    /// Visible actions left unlabelled because the page has more than 100.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marks_omitted: Option<usize>,
     /// The JPEG, base64-encoded as Chrome returns it and MCP expects it.
+    #[serde(skip)]
     pub jpeg_base64: String,
 }
 
@@ -664,18 +708,42 @@ async fn screenshot_session(
     cdp_wait_ready(&mut ws, &mut id, opts.wait_for.as_deref(), opts.timeout).await?;
     tokio::time::sleep(opts.settle).await;
 
-    let page = cdp_eval(&mut ws, id, "[location.href, document.title.slice(0, 300)]").await?;
-    let final_url = page[0].as_str().unwrap_or_default().to_string();
+    let page: PageInfo = serde_json::from_value(cdp_eval(&mut ws, id, PAGE_INFO_JS).await?)
+        .context("reading the page size")?;
+    id += 1;
+    let final_url = page.url;
     validate_cached_url(&final_url, opts.allow_local)
         .context("page navigated to a URL that is not allowed or failed to load")?;
 
-    let shot = cdp_call(
-        &mut ws,
-        id + 1,
-        "Page.captureScreenshot",
-        json!({ "format": "jpeg", "quality": 70 }),
-    )
-    .await?;
+    let mut capture = json!({ "format": "jpeg", "quality": 70 });
+    let (view, scale) = match opts.region {
+        Some(region) => {
+            let (view, scale) = fit_region(region, page.width, page.height, opts.width)?;
+            capture["captureBeyondViewport"] = true.into();
+            capture["clip"] = json!({
+                "x": view.x, "y": view.y, "width": view.width, "height": view.height,
+                "scale": scale
+            });
+            (view, scale)
+        }
+        None => {
+            let view = Rect {
+                x: page.scroll_x,
+                y: page.scroll_y,
+                width: opts.width,
+                height: opts.height,
+            };
+            (view, 1.0)
+        }
+    };
+    let (marks, omitted) = if opts.marks {
+        let (marks, omitted) = draw_marks(&mut ws, &mut id, &final_url, view, scale).await?;
+        (Some(marks), omitted)
+    } else {
+        (None, 0)
+    };
+
+    let shot = cdp_call(&mut ws, id, "Page.captureScreenshot", capture).await?;
     let jpeg_base64 = shot
         .get("data")
         .and_then(Value::as_str)
@@ -684,12 +752,151 @@ async fn screenshot_session(
         .to_string();
     Ok(Screenshot {
         final_url,
-        title: page[1].as_str().unwrap_or_default().to_string(),
-        width: opts.width,
-        height: opts.height,
+        title: page.title,
+        width: (f64::from(view.width) * scale).round() as u32,
+        height: (f64::from(view.height) * scale).round() as u32,
+        view,
+        page_width: page.width,
+        page_height: page.height,
+        marks,
+        marks_omitted: (omitted > 0).then_some(omitted),
         jpeg_base64,
     })
 }
+
+#[cfg(feature = "js")]
+#[derive(Deserialize)]
+struct PageInfo {
+    url: String,
+    title: String,
+    width: u32,
+    height: u32,
+    scroll_x: u32,
+    scroll_y: u32,
+}
+
+#[cfg(feature = "js")]
+const PAGE_INFO_JS: &str = "(() => {
+  const d = document.documentElement, b = document.body;
+  const n = v => Math.max(0, Math.round(v)) || 0;
+  return {
+    url: location.href, title: document.title.slice(0, 300),
+    width: n(Math.max(d.scrollWidth, b?.scrollWidth ?? 0)),
+    height: n(Math.max(d.scrollHeight, b?.scrollHeight ?? 0)),
+    scroll_x: n(scrollX), scroll_y: n(scrollY),
+  };
+})()";
+
+/// Cut `region` to the page and pick the scale that fills `target_width`, within
+/// 4x and an image height of 2000.
+#[cfg(feature = "js")]
+fn fit_region(region: Rect, page_w: u32, page_h: u32, target_width: u32) -> Result<(Rect, f64)> {
+    let view = Rect {
+        width: region.width.min(page_w.saturating_sub(region.x)),
+        height: region.height.min(page_h.saturating_sub(region.y)),
+        ..region
+    };
+    if view.width == 0 || view.height == 0 {
+        bail!("region is empty or outside the page, which is {page_w}x{page_h}");
+    }
+    let scale = (f64::from(target_width) / f64::from(view.width))
+        .min(2000.0 / f64::from(view.height))
+        .min(4.0);
+    Ok((view, scale))
+}
+
+/// More boxes than this make the image unreadable and the list expensive.
+#[cfg(feature = "js")]
+const MAX_MARKS: usize = 100;
+
+/// Label the actions visible in `view`. Returns them and how many were left out
+/// by [`MAX_MARKS`]. Ids come from the same
+/// extractor as `observe_url`, run on the live DOM.
+#[cfg(feature = "js")]
+async fn draw_marks(
+    ws: &mut Ws,
+    id: &mut u64,
+    page_url: &str,
+    view: Rect,
+    scale: f64,
+) -> Result<(Vec<Mark>, usize)> {
+    let tag = format!("({TAG_VISIBLE_JS})({}, {:?})", json!(view), MARK_ATTR);
+    let boxes: Vec<Rect> = serde_json::from_value(cdp_eval(ws, *id, &tag).await?)
+        .context("locating the page's actions")?;
+    *id += 1;
+    let html = cdp_eval(ws, *id, &cdp_byte_capped_outer_html_expr(MAX_RENDER_BYTES)).await?;
+    *id += 1;
+
+    let actions = extract_actions(
+        html.as_str().unwrap_or_default(),
+        page_url,
+        ActionLimits::uniform(usize::MAX),
+    );
+    let mut marks: Vec<Mark> = actions
+        .marked()
+        .into_iter()
+        .filter_map(|a| {
+            Some(Mark {
+                rect: *boxes.get(a.mark as usize)?,
+                id: a.action_id,
+                text: a.text,
+                href: a.href,
+            })
+        })
+        .collect();
+    marks.sort_by_key(|m| (m.rect.y, m.rect.x));
+    let omitted = marks.len().saturating_sub(MAX_MARKS);
+    marks.truncate(MAX_MARKS);
+
+    cdp_eval(ws, *id, &format!("({DRAW_JS})({}, {scale})", json!(marks))).await?;
+    *id += 1;
+    Ok((marks, omitted))
+}
+
+/// Tag each visible, uncovered control in `view` with its index in the returned
+/// list of boxes.
+#[cfg(feature = "js")]
+const TAG_VISIBLE_JS: &str = "(view, attr) => {
+  document.querySelectorAll(`[${attr}]`).forEach(e => e.removeAttribute(attr));
+  const boxes = [];
+  for (const e of document.querySelectorAll('a[href],button,input,select,textarea')) {
+    const r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    if (!e.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    const x = Math.round(r.left + scrollX), y = Math.round(r.top + scrollY);
+    if (x < 0 || y < 0 || x >= view.x + view.width || y >= view.y + view.height) continue;
+    if (x + r.width <= view.x || y + r.height <= view.y) continue;
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (top && !e.contains(top) && !top.contains(e)) continue;
+    e.setAttribute(attr, boxes.length);
+    boxes.push({ x, y, width: Math.round(r.width), height: Math.round(r.height) });
+  }
+  return boxes;
+}";
+
+/// Sizes are divided by the scale so labels look the same in an enlarged region.
+#[cfg(feature = "js")]
+const DRAW_JS: &str = "(marks, scale) => {
+  const px = v => v / scale + 'px';
+  const colors = { link: '#c2185b', button: '#1565c0', form: '#2e7d32', download: '#e65100' };
+  const add = (parent, style, text) => {
+    const e = document.createElement('div');
+    e.style.all = 'initial';
+    Object.assign(e.style, { position: 'absolute', boxSizing: 'border-box' }, style);
+    if (text) e.textContent = text;
+    return parent.appendChild(e);
+  };
+  const layer = add(document.documentElement,
+    { left: 0, top: 0, zIndex: 2147483647, pointerEvents: 'none' });
+  for (const { id, box: b } of marks) {
+    const color = colors[id.split('_')[0]];
+    add(layer, { left: b.x + 'px', top: b.y + 'px', width: b.width + 'px',
+      height: b.height + 'px', border: `${px(1.5)} solid ${color}` });
+    add(layer, { left: b.x + 'px', top: Math.max(0, b.y - 11 / scale) + 'px',
+      background: color, color: '#fff', font: `bold ${px(9)}/${px(11)} Arial, sans-serif`,
+      padding: `0 ${px(2)}`, whiteSpace: 'nowrap' }, id);
+  }
+}";
 
 /// Send one CDP request and return the `result` of the matching-id response.
 #[cfg(feature = "js")]
@@ -908,6 +1115,32 @@ mod tests {
             .collect();
         let unique: std::collections::HashSet<_> = guards.iter().map(|g| g.0.clone()).collect();
         assert_eq!(unique.len(), guards.len());
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn regions_are_cut_to_the_page_and_enlarged_within_limits() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let fit = |r| fit_region(r, 1000, 5000, 1280);
+        assert_eq!(fit(rect(0, 0, 640, 100)).unwrap().1, 2.0);
+        assert_eq!(fit(rect(0, 0, 10, 10)).unwrap().1, 4.0);
+        // A whole-page overview shrinks to the height limit.
+        assert_eq!(
+            fit(rect(0, 0, 1000, 9000)).unwrap(),
+            (rect(0, 0, 1000, 5000), 0.4)
+        );
+        assert_eq!(
+            fit(rect(900, 4990, 500, 500)).unwrap().0,
+            rect(900, 4990, 100, 10)
+        );
+        assert!(fit(rect(0, 5000, 10, 10)).is_err());
+        assert!(fit(rect(0, 0, 0, 10)).is_err());
+        assert!(fit(rect(u32::MAX, u32::MAX, u32::MAX, u32::MAX)).is_err());
     }
 
     #[cfg(feature = "js")]
