@@ -18,6 +18,10 @@ All notable changes to RustBrowser are documented here. The format is based on
   to 4x, including parts below the fold.
 - The JSON next to the image now also has `view`, `page_width` and `page_height`.
 
+### Fixed
+- A malformed header sent to the local screening proxy stopped the MCP server.
+  Web pages could not trigger this; another program on the machine could.
+
 ## [1.9.1]
 
 ### Security

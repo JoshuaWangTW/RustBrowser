@@ -148,6 +148,24 @@ async fn marks_name_the_visible_actions_as_observe_does() {
 
 #[tokio::test]
 #[ignore = "requires a local Chrome; run with --ignored"]
+async fn marks_survive_a_page_that_reacts_to_dom_changes() {
+    let server = MockServer::start().await;
+    let page = r#"<a href="/docs">Docs</a><script>
+      new MutationObserver(() => {
+        for (const e of document.querySelectorAll('[data-rb-mark]')) e.removeAttribute('data-rb-mark');
+      }).observe(document, { subtree: true, attributes: true });
+    </script>"#;
+    serve(&server, "/", page).await;
+    let opts = ScreenshotOptions {
+        marks: true,
+        ..local()
+    };
+    let shot = screenshot(&server.uri(), &opts).await.unwrap();
+    assert_eq!(shot.marks.unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a local Chrome; run with --ignored"]
 async fn marks_left_out_of_a_crowded_page_are_counted() {
     let server = MockServer::start().await;
     let links: String = (0..120)

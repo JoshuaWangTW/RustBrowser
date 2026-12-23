@@ -809,6 +809,10 @@ fn fit_region(region: Rect, page_w: u32, page_h: u32, target_width: u32) -> Resu
 #[cfg(feature = "js")]
 const MAX_MARKS: usize = 100;
 
+/// Actions of one kind read from the page; bounds memory on a hostile page.
+#[cfg(feature = "js")]
+const MAX_SCANNED: usize = 5000;
+
 /// Label the actions visible in `view`. Returns them and how many were left out
 /// by [`MAX_MARKS`]. Ids come from the same
 /// extractor as `observe_url`, run on the live DOM.
@@ -820,18 +824,18 @@ async fn draw_marks(
     view: Rect,
     scale: f64,
 ) -> Result<(Vec<Mark>, usize)> {
-    let tag = format!("({TAG_VISIBLE_JS})({}, {:?})", json!(view), MARK_ATTR);
-    let boxes: Vec<Rect> = serde_json::from_value(cdp_eval(ws, *id, &tag).await?)
-        .context("locating the page's actions")?;
-    *id += 1;
-    let html = cdp_eval(ws, *id, &cdp_byte_capped_outer_html_expr(MAX_RENDER_BYTES)).await?;
+    // One evaluation, so page scripts cannot change the DOM between tag and read.
+    let tag_and_read = format!(
+        "[({TAG_VISIBLE_JS})({}, {MARK_ATTR:?}), {}]",
+        json!(view),
+        cdp_byte_capped_outer_html_expr(MAX_RENDER_BYTES)
+    );
+    let (boxes, html): (Vec<Rect>, String) =
+        serde_json::from_value(cdp_eval(ws, *id, &tag_and_read).await?)
+            .context("locating the page's actions")?;
     *id += 1;
 
-    let actions = extract_actions(
-        html.as_str().unwrap_or_default(),
-        page_url,
-        ActionLimits::uniform(usize::MAX),
-    );
+    let actions = extract_actions(&html, page_url, ActionLimits::uniform(MAX_SCANNED));
     let mut marks: Vec<Mark> = actions
         .marked()
         .into_iter()
@@ -888,6 +892,10 @@ const DRAW_JS: &str = "(marks, scale) => {
   };
   const layer = add(document.documentElement,
     { left: 0, top: 0, zIndex: 2147483647, pointerEvents: 'none' });
+  // A positioned <html> would shift the layer; put it back at the page origin.
+  const at = layer.getBoundingClientRect();
+  layer.style.left = -(at.left + scrollX) + 'px';
+  layer.style.top = -(at.top + scrollY) + 'px';
   for (const { id, box: b } of marks) {
     const color = colors[id.split('_')[0]];
     add(layer, { left: b.x + 'px', top: b.y + 'px', width: b.width + 'px',

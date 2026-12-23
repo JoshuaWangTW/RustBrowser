@@ -131,7 +131,8 @@ height of 2000. A region that is empty or outside the page is an error.
 and form field, and draws its id on the image. A form field's id is
 `form_N.<name>`. Ids are numbered like `observe_url`'s, but the page is loaded
 again: if its content changed or `observe_url` did not run its scripts, compare
-`text` and `href` before you use an id. At most 100 marks are drawn, top to
+`text` and `href` before you use an id. `observe_url` lists 100 of each kind by
+default, so raise its `max_actions` for higher ids. At most 100 marks are drawn, top to
 bottom, and `marks_omitted` counts the rest. Labels can cover text on dense
 pages; capture without `marks`, or a smaller `region`, to read it.
 
