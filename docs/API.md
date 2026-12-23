@@ -116,7 +116,8 @@ clamped.
 | `allow_local` | bool | `false` |
 
 It needs a local Chrome, Chromium or Edge. Each call starts a new browser with
-no cookies. If `js_wait_for` never matches, the page is captured as it is when
+no cookies. A JPEG is usually 30–150 KB; a very detailed page at the largest
+viewport can exceed 1 MB. If `js_wait_for` never matches, the page is captured as it is when
 `timeout_secs` runs out.
 
 ### Session tools (stateful Browser Use)

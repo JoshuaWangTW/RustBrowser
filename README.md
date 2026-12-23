@@ -68,7 +68,7 @@ Release 執行檔約 **8 MB** 單一靜態檔;熱路徑抓取+萃取(含網路)�
 | `robots` | `src/robots.rs` | (opt-in)抓取/解析/快取 robots.txt,強制 Disallow 規則 |
 | `cache` | `src/cache.rs` | 分層快取 fetch HTML 與 headless render DOM,含 TTL、`info`/`prune`/`clear` 維護 |
 | `render` | `src/render.rs` | 偵測 JS 動態站,呼叫系統 Chrome `--dump-dom` 補渲染 |
-| `proxy` | `src/proxy.rs` | 截圖時 Chrome 的唯一出口:解析網域、套用 SSRF 黑名單後才連線 |
+| `proxy` | `src/proxy.rs` | headless Chrome(DOM 渲染與截圖)的唯一出口:解析網域、套用 SSRF 黑名單後才連線 |
 | `extract` | `src/extract.rs` | Readability 萃取正文(article),或整頁 body 擷取(full,去 script/style) |
 | `budget` | `src/budget.rs` | 依 token 預算在段落邊界截斷輸出 |
 | `convert` | `src/convert.rs` | 乾淨 HTML → 精簡 Markdown,壓縮對齊空格 |

@@ -311,8 +311,17 @@ impl BrowserCore {
                 used_headless = true;
             } else {
                 let rendered = match &opts.js_wait_for {
-                    Some(sel) => render::render_html_cdp(&fetched.final_url, sel, budget).await,
-                    None => render::render_html(&fetched.final_url, budget).await,
+                    Some(sel) => {
+                        let r = render::CdpRender {
+                            wait_for: Some(sel),
+                            allow_local: opts.allow_local,
+                            ..Default::default()
+                        };
+                        render::render_html_cdp_with(&fetched.final_url, budget, r).await
+                    }
+                    None => {
+                        render::render_html_with(&fetched.final_url, budget, opts.allow_local).await
+                    }
                 };
                 if let Ok(html) = rendered {
                     fetched.raw_bytes = html.len();

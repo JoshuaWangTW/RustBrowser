@@ -5,6 +5,25 @@ All notable changes to RustBrowser are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) from `1.0.0` onward (see
 [Stability & versioning](README.md#穩定性與版本-stability--versioning)).
 
+## [1.9.1]
+
+### Security
+- **DOM renders now use the screening proxy**: until now a script on a public
+  page could make headless Chrome load an internal address, and RB returned the
+  result through `fetch_url`, `observe_url` or a session. Every headless browser
+  RB starts now reaches the network only through `src/proxy.rs`.
+- **Renders that start together no longer share a browser**: profile directories
+  were named by timestamp only, and two could match. The renders then shared one
+  Chrome, including any session cookies in it, and could fail or mix up pages.
+
+### Changed
+- `render::render_html` and `render::render_html_cdp` refuse local targets. Use
+  the new `render_html_with`, or `CdpRender::allow_local`, to opt in. The CLI and
+  MCP `allow_local` options work as before.
+- Headless Chrome no longer uses the system proxy settings.
+- When Chrome shows its own error page, the render fails and RB keeps the HTTP
+  snapshot.
+
 ## [1.9.0]
 
 **Screenshots on request**: RB can now show a page, not only read it.
