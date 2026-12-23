@@ -9,6 +9,8 @@
 use std::path::Path;
 #[cfg(feature = "js")]
 use std::process::Stdio;
+#[cfg(feature = "js")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 #[cfg(feature = "js")]
 use std::time::Instant;
@@ -364,6 +366,23 @@ pub async fn render_html_cdp_with(url: &str, budget: Duration, r: CdpRender<'_>)
     outcome
 }
 
+/// A new, empty profile directory. The guard removes it even on early return,
+/// cancellation, or panic.
+#[cfg(feature = "js")]
+fn new_profile_dir() -> Result<TempDirGuard> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // The clock alone repeats when renders start together; the counter does not.
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("rustbrowser-cdp-{}-{uniq}-{n}", std::process::id()));
+    std::fs::create_dir(&dir).context("creating the browser profile directory")?;
+    Ok(TempDirGuard(dir))
+}
+
 /// A headless Chrome with a DevTools port and a single-use profile. Fields drop
 /// in order: the process is killed before its profile directory is removed.
 #[cfg(feature = "js")]
@@ -378,16 +397,7 @@ impl CdpChrome {
         let chrome = find_chrome()
             .context("no Chrome/Chromium/Edge found; set RUSTBROWSER_CHROME to its full path")?;
 
-        let uniq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let user_dir =
-            std::env::temp_dir().join(format!("rustbrowser-cdp-{}-{uniq}", std::process::id()));
-        let _ = std::fs::create_dir_all(&user_dir);
-        // Guarantees the temp dir is removed even on early return, cancellation,
-        // or panic — a plain call at the end of this function would miss all three.
-        let user_dir = TempDirGuard(user_dir);
+        let user_dir = new_profile_dir()?;
 
         args.push("--remote-debugging-port=0".into());
         args.push(format!("--user-data-dir={}", user_dir.0.display()));
@@ -871,6 +881,33 @@ mod tests {
             cdp_ready_probe(None),
             "document.readyState === \"complete\""
         );
+    }
+
+    /// Two renders sharing a profile would share one Chrome and its cookies.
+    #[cfg(feature = "js")]
+    #[test]
+    fn concurrent_renders_never_share_a_profile() {
+        // Start every round together; names collide only within one clock tick.
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    (0..200)
+                        .map(|_| {
+                            start.wait();
+                            new_profile_dir().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let guards: Vec<_> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let unique: std::collections::HashSet<_> = guards.iter().map(|g| g.0.clone()).collect();
+        assert_eq!(unique.len(), guards.len());
     }
 
     #[cfg(feature = "js")]

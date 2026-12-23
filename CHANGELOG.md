@@ -12,6 +12,9 @@ All notable changes to RustBrowser are documented here. The format is based on
   page could make headless Chrome load an internal address, and RB returned the
   result through `fetch_url`, `observe_url` or a session. Every headless browser
   RB starts now reaches the network only through `src/proxy.rs`.
+- **Renders that start together no longer share a browser**: profile directories
+  were named by timestamp only, and two could match. The renders then shared one
+  Chrome, including any session cookies in it, and could fail or mix up pages.
 
 ### Changed
 - `render::render_html` and `render::render_html_cdp` refuse local targets. Use
