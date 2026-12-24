@@ -147,14 +147,13 @@ fn parse_head(head: &[u8]) -> Result<ProxyRequest> {
     let mut out = format!("{method} {path} {version}\r\n").into_bytes();
     let mut body_len = 0;
     for line in lines.filter(|l| !l.is_empty()) {
-        let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        let colon = line.iter().position(|b| *b == b':');
+        let (name, value) = line.split_at(colon.context("malformed proxy header")?);
         if name.eq_ignore_ascii_case(b"transfer-encoding") {
             bail!("chunked request bodies are not supported");
         }
         if name.eq_ignore_ascii_case(b"content-length") {
-            body_len = std::str::from_utf8(&line[name.len() + 1..])?
-                .trim()
-                .parse()?;
+            body_len = std::str::from_utf8(&value[1..])?.trim().parse()?;
         }
         if name.eq_ignore_ascii_case(b"connection")
             || name.eq_ignore_ascii_case(b"proxy-connection")
@@ -250,6 +249,12 @@ mod tests {
 
     /// An origin that ignores `Connection: close` must not receive the next
     /// request, which may be meant for an internal host.
+    #[test]
+    fn a_header_without_a_colon_is_refused() {
+        let head = b"GET http://example.com/ HTTP/1.1\r\nContent-Length\r\n\r\n";
+        assert!(parse_head(head).is_err());
+    }
+
     #[tokio::test]
     async fn a_connection_carries_only_one_request() {
         let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

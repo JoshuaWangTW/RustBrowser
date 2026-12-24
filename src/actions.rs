@@ -9,6 +9,10 @@ use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
 use url::Url;
 
+/// Attribute a screenshot puts on visible elements before extracting actions, so
+/// each action can be traced back to the element it came from.
+pub(crate) const MARK_ATTR: &str = "data-rb-mark";
+
 /// The operable surface of a page.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ActionTree {
@@ -30,6 +34,59 @@ impl ActionTree {
     pub fn len(&self) -> usize {
         self.links.len() + self.forms.len() + self.buttons.len() + self.downloads.len()
     }
+
+    /// Every action whose element was tagged with [`MARK_ATTR`].
+    #[cfg(feature = "js")]
+    pub(crate) fn marked(&self) -> Vec<MarkedAction> {
+        let link = |mark: Option<u32>, id: &str, text: &str, href: Option<&str>| {
+            Some(MarkedAction {
+                mark: mark?,
+                action_id: id.to_string(),
+                text: truncate_chars(text, 80),
+                href: href.map(str::to_string),
+            })
+        };
+        let links = self
+            .links
+            .iter()
+            .map(|a| link(a.mark, &a.action_id, &a.text, Some(&a.href)));
+        let downloads = self
+            .downloads
+            .iter()
+            .map(|a| link(a.mark, &a.action_id, &a.text, Some(&a.href)));
+        let buttons = self
+            .buttons
+            .iter()
+            .map(|a| link(a.mark, &a.action_id, &a.text, None));
+        let forms = self.forms.iter().flat_map(|f| {
+            f.fields
+                .iter()
+                .map(|x| {
+                    link(
+                        x.mark,
+                        &format!("{}.{}", f.action_id, x.name),
+                        &x.kind,
+                        None,
+                    )
+                })
+                .chain([link(f.mark, &f.submit_id, "submit", None)])
+        });
+        links
+            .chain(downloads)
+            .chain(buttons)
+            .chain(forms)
+            .flatten()
+            .collect()
+    }
+}
+
+/// An action together with the tag of the element it came from.
+#[cfg(feature = "js")]
+pub(crate) struct MarkedAction {
+    pub mark: u32,
+    pub action_id: String,
+    pub text: String,
+    pub href: Option<String>,
 }
 
 /// A navigable link: `follow` it to fetch its target.
@@ -38,6 +95,9 @@ pub struct LinkAction {
     pub action_id: String,
     pub text: String,
     pub href: String,
+    /// The element's [`MARK_ATTR`] value, when a screenshot tagged the page.
+    #[serde(skip)]
+    pub mark: Option<u32>,
 }
 
 /// A form that can be submitted without JavaScript.
@@ -51,6 +111,9 @@ pub struct FormAction {
     pub fields: Vec<FormField>,
     /// The id to submit this form, e.g. `form_0.submit`.
     pub submit_id: String,
+    /// The submit button's [`MARK_ATTR`] value, when a screenshot tagged the page.
+    #[serde(skip)]
+    pub mark: Option<u32>,
 }
 
 /// A single form control.
@@ -64,6 +127,9 @@ pub struct FormField {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<FormOption>,
     pub required: bool,
+    /// The element's [`MARK_ATTR`] value, when a screenshot tagged the page.
+    #[serde(skip)]
+    pub mark: Option<u32>,
 }
 
 /// A selectable option. `value` is what a form submit sends; `label` is what the
@@ -82,6 +148,9 @@ pub struct ButtonAction {
     pub text: String,
     /// `button`, `submit`, or `reset`.
     pub kind: String,
+    /// The element's [`MARK_ATTR`] value, when a screenshot tagged the page.
+    #[serde(skip)]
+    pub mark: Option<u32>,
 }
 
 /// A link that downloads a file rather than navigating.
@@ -92,6 +161,9 @@ pub struct DownloadAction {
     pub href: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    /// The element's [`MARK_ATTR`] value, when a screenshot tagged the page.
+    #[serde(skip)]
+    pub mark: Option<u32>,
 }
 
 /// Caps so the action tree can't explode on a huge page.
@@ -184,6 +256,7 @@ fn link_and_download_actions(
                         href,
                         filename: (!filename.is_empty())
                             .then(|| truncate_chars(&filename, MAX_FILENAME_CHARS)),
+                        mark: mark_of(&el),
                     });
                 }
             }
@@ -193,6 +266,7 @@ fn link_and_download_actions(
                         action_id: format!("link_{}", links.len()),
                         text,
                         href,
+                        mark: mark_of(&el),
                     });
                 }
             }
@@ -231,6 +305,10 @@ fn filename_from_href(href: &str) -> Option<String> {
 
 fn form_actions(doc: &Html, base: &Option<Url>, limits: &ActionLimits) -> Vec<FormAction> {
     let form_sel = Selector::parse("form").expect("valid selector");
+    let submit_sel = Selector::parse(
+        "button:not([type]), button[type=submit], input[type=submit], input[type=image]",
+    )
+    .expect("valid selector");
     let mut forms = Vec::new();
     for form in doc.select(&form_sel) {
         if forms.len() >= limits.max_forms {
@@ -254,6 +332,7 @@ fn form_actions(doc: &Html, base: &Option<Url>, limits: &ActionLimits) -> Vec<Fo
             method,
             action,
             fields,
+            mark: form.select(&submit_sel).find_map(|b| mark_of(&b)),
         });
     }
     forms
@@ -310,6 +389,7 @@ fn form_fields(form: &ElementRef, limits: &ActionLimits) -> Vec<FormField> {
             value,
             options,
             required,
+            mark: mark_of(&el),
         });
     }
     fields
@@ -341,9 +421,14 @@ fn button_actions(doc: &Html, max: usize) -> Vec<ButtonAction> {
             action_id: format!("button_{}", out.len()),
             text,
             kind,
+            mark: mark_of(&el),
         });
     }
     out
+}
+
+fn mark_of(el: &ElementRef) -> Option<u32> {
+    el.value().attr(MARK_ATTR)?.parse().ok()
 }
 
 fn within_form(el: &ElementRef) -> bool {

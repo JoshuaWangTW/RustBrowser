@@ -247,7 +247,7 @@ Fallback Policy 的嚴格分層:**RB 解不了 → 才進 Chrome**。v1.4 把「
 - **`fetch_url`** — 抓單一頁面
 - **`fetch_urls`** — 一次並發抓多個頁面(比反覆呼叫 `fetch_url` 快得多)
 - **`observe_url`** — 抓頁面摘要 **+ action tree**(links/forms/buttons/downloads,JSON),給 Browser Use「接下來能做什麼」的決策用
-- **`screenshot_url`** — 看畫面:回傳一張 JPEG 截圖(預設 1280×800)。只在外觀重要時用(版面、圖表、canvas/WebGL、檢查自己做的 UI),讀文字仍用 `fetch_url`。每次開全新、無 cookie 的瀏覽器,不能點擊或捲動
+- **`screenshot_url`** — 看畫面:回傳一張 JPEG 截圖(預設 1280×800)。只在外觀重要時用(版面、圖表、canvas/WebGL、檢查自己做的 UI),讀文字仍用 `fetch_url`。`marks` 在連結、按鈕、表單欄位上標出編號(與 `observe_url` 的 action id 同一套);`region` 放大頁面某一塊,也能看首屏以下。每次開全新、無 cookie 的瀏覽器,不能點擊或捲動
 
 專案根目錄已附 `.mcp.json`(指向 release binary)。或手動註冊:
 

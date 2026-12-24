@@ -5,6 +5,23 @@ All notable changes to RustBrowser are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) from `1.0.0` onward (see
 [Stability & versioning](README.md#穩定性與版本-stability--versioning)).
 
+## [1.10.0]
+
+**Numbered marks and region zoom**: a screenshot can now say what is on it.
+
+### Added
+- `screenshot_url` takes `marks`: it draws a labelled box on each visible link,
+  button and form field and lists them with their ids, text and page position.
+  Ids come from the extractor behind `observe_url`. At most 100 are drawn;
+  `marks_omitted` says how many were left out.
+- `screenshot_url` takes `region`: it captures one part of the page, enlarged up
+  to 4x, including parts below the fold.
+- The JSON next to the image now also has `view`, `page_width` and `page_height`.
+
+### Fixed
+- A malformed header sent to the local screening proxy stopped the MCP server.
+  Web pages could not trigger this; another program on the machine could.
+
 ## [1.9.1]
 
 ### Security
